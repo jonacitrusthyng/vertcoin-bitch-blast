@@ -67,8 +67,12 @@ public static class MinerSetup
         try { var stdout = p.StandardOutput.ReadToEndAsync(timeout.Token); var stderr = p.StandardError.ReadToEndAsync(timeout.Token); await Task.WhenAll(stdout, stderr, p.WaitForExitAsync(timeout.Token)); if(p.ExitCode != 0) throw new IOException("GPU detection failed: " + await stderr); return Gpu.Parse(await stdout + "\n" + await stderr); }
         finally { if (!p.HasExited) p.Kill(true); }
     }
-    public static async Task<string> BenchmarkAsync(string exe, string data, Gpu gpu, int intensity, int temperature, CancellationToken ct)
+    public static Task<string> BenchmarkAsync(string exe, string data, Gpu gpu, int intensity, int temperature, CancellationToken ct)
+        => BenchmarkAsync(exe, data, [gpu], intensity, temperature, ct);
+
+    public static async Task<string> BenchmarkAsync(string exe, string data, IReadOnlyList<Gpu> gpus, int intensity, int temperature, CancellationToken ct)
     {
+        var devices = Gpu.DeviceArguments(gpus.Select(gpu => gpu.Key).ToArray(), intensity, temperature);
         if(!File.Exists(data) || new FileInfo(data).Length!=DataBytes) throw new IOException("Prepare the Verthash data file before testing a GPU.");
         foreach(var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exe)))
         { using(p) { throw new IOException("Another VerthashMiner process is running. Stop it before testing a GPU."); } }
@@ -79,7 +83,10 @@ public static class MinerSetup
         // This checksum-valid address encodes version 71 + twenty ZERO bytes. It is
         // only an offline test vector, never a live pool payout address or a wallet.
         const string nullTestAddress="VZzpuiATQouD4mu9jnedRuKrgpHyY2Me1w";
-        using var worker=new MinerWorker(exe,"--benchmark","--url","http://127.0.0.1:1","--user","benchmark","--pass","x","--coinbase-addr",nullTestAddress,"--verthash-data",data,gpu.Backend=="cu"?"--cu-devices":"--cl-devices",$"{gpu.Index}:b50:o{intensity}:m1:t{temperature}","--log-file");
+        using var worker = new MinerWorker(exe, [
+            "--benchmark", "--url", "http://127.0.0.1:1", "--user", "benchmark", "--pass", "x",
+            "--coinbase-addr", nullTestAddress, "--verthash-data", data, .. devices, "--log-file"
+        ]);
         var stats=new MinerStats(); var watch=Stopwatch.StartNew();
         worker.Start();
         try
@@ -93,10 +100,16 @@ public static class MinerSetup
                     using var stream=new FileStream(log,FileMode.Open,FileAccess.Read,FileShare.ReadWrite);using var reader=new StreamReader(stream);
                     foreach(string line in (await reader.ReadToEndAsync(ct)).Split('\n')) stats.Read(line);
                 }
-                if(stats.Hashrate>0) return $"GPU test passed · {gpu.Name} · {stats.Hashrate:N2} kH/s (short offline sample, not a pool earnings estimate)." + (stats.MonitoringUnavailable?" Temperature monitoring is unavailable; the miner cannot enforce its temperature limit on this GPU.":"");
                 if(!worker.Running) throw new IOException("GPU test failed. "+(stats.LastError==""?"The miner exited; inspect its local log.":stats.LastError));
+                // VerthashMiner logs a mining-thread ID for each selected device.
+                if (stats.ReportingGpuCount == gpus.Count)
+                {
+                    string tested = string.Join(", ", gpus.Select(gpu => gpu.ToString()));
+                    return $"GPU test passed · {tested} · {stats.Hashrate:N2} kH/s combined (short offline sample)."
+                        + (stats.MonitoringUnavailable ? " Temperature monitoring is unavailable on one or more GPUs. The miner cannot enforce the temperature limit on those devices." : "");
+                }
             }
-            throw new IOException("No hashrate reported within 35 seconds. "+(stats.LastError==""?"Inspect the miner log and try another GPU or driver.":stats.LastError));
+            throw new IOException($"{stats.ReportingGpuCount} of {gpus.Count} selected GPUs reported a positive hashrate within 35 seconds. " + (stats.LastError == "" ? "Inspect the miner log for details." : stats.LastError));
         }
         finally { worker.Stop(); }
     }

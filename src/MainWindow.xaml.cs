@@ -32,7 +32,7 @@ public partial class MainWindow : Window
         AddressInput.Text=settings.Address; MinerInput.Text=settings.MinerPath; DataInput.Text=settings.DataPath;
         AutoToggle.IsChecked=settings.AutoAi; IntensityInput.Text=settings.Occupancy.ToString(); TemperatureInput.Text=settings.Temperature.ToString(); IdleInput.Text=settings.IdleSeconds.ToString();
         ProcessesInput.Text=settings.PauseProcesses; CustomUrlInput.Text=settings.CustomUrl; CustomPasswordInput.Text=settings.CustomPassword; WorkerInput.Text=settings.WorkerName;
-        AiSummary.Text=settings.AutoAi ? "Pause for local AI. Resume when it’s idle." : "Manual mode · mining keeps the selected GPU.";
+        AiSummary.Text=settings.AutoAi ? "Pause for local AI. Resume when it’s idle." : "Manual mode · mining continues during AI use.";
     }
     private void UpdateWallet()
     {
@@ -73,7 +73,13 @@ public partial class MainWindow : Window
         {
             if(controller.Enabled) { await controller.StopAsync(); SetRunning(false); PlayEffect("stop"); Comment("stop","Mining stopped. The walnut is back in its little chair.",true); return; }
             if(!AddressValidator.Valid(settings.Address)) { ShowPanel(WalletPanel); AddressInput.Focus(); FooterStatus.Text="Add your public Vertcoin receiving address first."; return; }
-            try { settings.Validate(); } catch { ShowPanel(SettingsPanel); throw; }
+            try
+            {
+                settings.Validate();
+                if (GpuSelect.ItemsSource != null && settings.GpuKeys.Except(GpuOptions.Select(option => option.Device.Key)).Any())
+                    throw new InvalidOperationException("A saved GPU is missing. Scan GPUs, review the selection, and save settings before starting.");
+            }
+            catch { ShowPanel(SettingsPanel); throw; }
             controller.Start(settings); SetRunning(true); PlayEffect("blast"); Comment("start","Blast requested. The GPU still has to do the paperwork.",true); StartButton.Content="■  Stop mining";
         }
         finally { StartButton.IsEnabled=true; }
@@ -91,7 +97,7 @@ public partial class MainWindow : Window
         StatusBadge.Text=(s.Active ? "●  " : "○  ")+s.State;
         MiningDetail.Text=s.Detail; HashrateText.Text=s.Hashrate>0 ? $"{s.Hashrate:N2} kH/s" : "— kH/s";
         SharesText.Text=$"{s.Accepted} accepted"; RejectedText.Text=s.Total>0 ? $"{s.Total-s.Accepted} rejected · {s.Total} submitted" : "No shares submitted yet";
-        AiSummary.Text=settings.AutoAi ? $"AI: {s.Ai} · resumes after {settings.IdleSeconds}s idle" : "Manual mode · mining keeps the selected GPU.";
+        AiSummary.Text=settings.AutoAi ? $"AI: {s.Ai} · resumes after {settings.IdleSeconds}s idle" : "Manual mode · mining continues during AI use.";
         if(s.Log!="") { LogBox.Text=s.Log; LogBox.ScrollToEnd(); }
         if(s.State.StartsWith("Mining stopped") || s.State=="Controller already running") SetRunning(false);
     }
@@ -101,7 +107,7 @@ public partial class MainWindow : Window
         await Safe(async()=>
         {
             AutoToggle.IsEnabled=false; bool restart=controller.Enabled;
-            try { if(restart) await controller.StopAsync(); settings.AutoAi=AutoToggle.IsChecked==true; settings.Save(); Comment(settings.AutoAi?"auto_on":"auto_off",settings.AutoAi?"AI gets first dibs. Mining can wait its damn turn.":"Manual mode. You are the GPU traffic controller.",true); AiSummary.Text=settings.AutoAi?"Pause for local AI. Resume when it’s idle.":"Manual mode · mining keeps the selected GPU."; if(restart){controller.Start(settings);SetRunning(true);} }
+            try { if(restart) await controller.StopAsync(); settings.AutoAi=AutoToggle.IsChecked==true; settings.Save(); Comment(settings.AutoAi?"auto_on":"auto_off",settings.AutoAi?"AI gets first dibs. Mining can wait its damn turn.":"Manual mode. You are the GPU traffic controller.",true); AiSummary.Text=settings.AutoAi?"Pause for local AI. Resume when it’s idle.":"Manual mode · mining continues during AI use."; if(restart){controller.Start(settings);SetRunning(true);} }
             finally { AutoToggle.IsEnabled=true; }
         });
     }
@@ -150,31 +156,58 @@ public partial class MainWindow : Window
             string data=string.IsNullOrWhiteSpace(DataInput.Text)?MinerSetup.DefaultData:Path.GetFullPath(DataInput.Text);
             if(!File.Exists(data) || new FileInfo(data).Length!=MinerSetup.DataBytes) await MinerSetup.GenerateDataAsync(exe,data,progress,setup.Token);
             DataInput.Text=data;settings.DataPath=data;settings.Save();await ScanGpu();
-            SetupStatus.Text="Miner and data are ready. Choose a GPU, save settings, then start mining.";
             FooterStatus.Text="✓  Your miner is ready.";
         }
         finally { setup.Dispose();setup=null;PrepareButton.IsEnabled=true;CancelSetupButton.IsEnabled=false;StartButton.IsEnabled=true; }
     });
     private void CancelSetupClick(object s,RoutedEventArgs e)=>setup?.Cancel();
+    private sealed class GpuOption(Gpu device, bool selected)
+    {
+        public Gpu Device { get; } = device;
+        public bool Selected { get; set; } = selected;
+    }
+
+    private IEnumerable<GpuOption> GpuOptions => GpuSelect.Items.Cast<GpuOption>();
+
+    private Gpu[] SelectedGpus()
+    {
+        var selected = GpuOptions.Where(option => option.Selected).Select(option => option.Device).ToArray();
+        if (selected.Length == 0) throw new ArgumentException("Scan GPUs and check at least one GPU.");
+        return selected;
+    }
+
     private async Task ScanGpu()
     {
-        string key=(GpuSelect.SelectedItem as Gpu)?.Key??settings.GpuKey;
-        string exe=MinerInput.Text;
-        if(!File.Exists(exe))throw new FileNotFoundException("Prepare the miner or select VerthashMiner.exe first.");
-        var devices=await MinerSetup.ScanAsync(exe,lifetime.Token);GpuSelect.ItemsSource=devices;
-        GpuSelect.SelectedItem=devices.FirstOrDefault(g=>g.Key==key); // Never silently choose a different GPU.
-        SetupStatus.Text=devices.Count>0?$"Found {devices.Count} GPU devices. Choose one and save settings.":"No compatible GPUs found. Check your GPU driver.";
+        string exe = MinerInput.Text;
+        if (!File.Exists(exe)) throw new FileNotFoundException("Prepare the miner or select VerthashMiner.exe first.");
+        var devices = await MinerSetup.ScanAsync(exe, lifetime.Token);
+        // Restore saved keys on first scan and when a disconnected GPU reappears.
+        // Keep any explicit changes the user has already made in the picker.
+        var wanted = settings.GpuKeys.Except(GpuOptions.Select(option => option.Device.Key))
+            .Concat(GpuOptions.Where(option => option.Selected).Select(option => option.Device.Key)).ToHashSet();
+        GpuSelect.ItemsSource = devices.Select(gpu => new GpuOption(gpu, wanted.Contains(gpu.Key))).ToArray();
+        var missing = wanted.Except(devices.Select(gpu => gpu.Key)).ToArray();
+        SetupStatus.Text = devices.Count == 0 ? "No compatible GPUs found. Check your GPU driver."
+            : $"Detected GPUs: {devices.Count}. Check the GPUs to mine with, then save settings.";
+        if (missing.Length > 0) SetupStatus.Text += $" Missing from this scan: {string.Join(", ", missing)}.";
     }
     private async void ScanClick(object s,RoutedEventArgs e)=>await Safe(ScanGpu);
     private async void TestGpuClick(object s,RoutedEventArgs e)=>await Safe(async()=>
     {
-        if(setup!=null)throw new InvalidOperationException("Wait for setup to finish first.");
-        if(GpuSelect.SelectedItem is not Gpu gpu)throw new ArgumentException("Scan and select a GPU first.");
-        if(await MiningController.ReadAiAsync(settings,lifetime.Token)!=IdleGpu.AiState.Idle)throw new InvalidOperationException("AI is busy or its status is unavailable. Wait until it is idle before testing the GPU.");
+        if (setup != null) throw new InvalidOperationException("Wait for setup to finish first.");
+        var gpus = SelectedGpus();
+        int intensity = Number(IntensityInput, 1, 100, "Intensity");
+        int temperature = Number(TemperatureInput, 50, 90, "Temperature limit");
         setup=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         var button=(Button)s;button.IsEnabled=false;PrepareButton.IsEnabled=false;StartButton.IsEnabled=false;CancelSetupButton.IsEnabled=true;
-        try { SetupStatus.Text="Testing the selected GPU offline · up to 35 seconds · no pool connection or wallet needed…";
-            SetupStatus.Text=await MinerSetup.BenchmarkAsync(MinerInput.Text,DataInput.Text,gpu,settings.Occupancy,settings.Temperature,setup.Token); }
+        try
+        {
+            if (await MiningController.ReadAiAsync(settings, setup.Token) != IdleGpu.AiState.Idle)
+                throw new InvalidOperationException("Wait until local AI is idle before testing the selected GPUs.");
+            setup.Token.ThrowIfCancellationRequested();
+            SetupStatus.Text = $"Testing offline · selected GPUs: {gpus.Length} · up to 35 seconds…";
+            SetupStatus.Text = await MinerSetup.BenchmarkAsync(MinerInput.Text, DataInput.Text, gpus, intensity, temperature, setup.Token);
+        }
         finally { setup.Dispose();setup=null;button.IsEnabled=true;PrepareButton.IsEnabled=true;StartButton.IsEnabled=true;CancelSetupButton.IsEnabled=false; }
     });
     private void BrowseMinerClick(object s,RoutedEventArgs e)
@@ -185,11 +218,19 @@ public partial class MainWindow : Window
     {
         var dialog=new OpenFileDialog{Filter="Verthash data|*.dat"};if(dialog.ShowDialog(this)==true)DataInput.Text=dialog.FileName;
     }
+    private static int Number(TextBox box, int min, int max, string label)
+    {
+        if (!int.TryParse(box.Text, out int value) || value < min || value > max)
+            throw new ArgumentException($"{label} must be between {min} and {max}.");
+        return value;
+    }
+
     private async void SaveSettingsClick(object s,RoutedEventArgs e)=>await Safe(()=>
     {
-        int Number(TextBox box,int min,int max,string label){if(!int.TryParse(box.Text,out int n)||n<min||n>max)throw new ArgumentException($"{label} must be between {min} and {max}.");return n;}
-        var next=settings.Copy();next.MinerPath=MinerInput.Text.Trim();next.DataPath=DataInput.Text.Trim();next.GpuKey=(GpuSelect.SelectedItem as Gpu)?.Key??"";
-        if(next.GpuKey=="")throw new ArgumentException("Scan and choose a GPU before saving.");
+        var next = settings.Copy();
+        next.MinerPath = MinerInput.Text.Trim();
+        next.DataPath = DataInput.Text.Trim();
+        next.GpuKeys = SelectedGpus().Select(gpu => gpu.Key).ToArray();
         next.Occupancy=Number(IntensityInput,1,100,"Intensity");next.Temperature=Number(TemperatureInput,50,90,"Temperature limit");next.IdleSeconds=Number(IdleInput,5,3600,"Idle delay");
         next.PauseProcesses=ProcessesInput.Text.Trim();next.CustomUrl=CustomUrlInput.Text.Trim();next.CustomPassword=CustomPasswordInput.Text;next.WorkerName=WorkerInput.Text.Trim();
         if(next.PoolId=="custom")Settings.ValidatePool(next.CustomUrl);

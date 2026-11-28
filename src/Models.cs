@@ -2,6 +2,7 @@ using System.IO;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 namespace VertcoinOcm;
 
@@ -19,6 +20,25 @@ public record Gpu(string Backend, int Index, string Name)
 {
     public override string ToString() => $"{Name} · {Backend.ToUpperInvariant()} {Index}";
     public string Key => $"{Backend}:{Index}";
+    internal static string[] DeviceArguments(string[] keys, int occupancy, int temperature)
+    {
+        if (keys.Length == 0)
+            throw new ArgumentException("Choose at least one GPU in Settings after scanning.");
+        if (keys.Any(key => key == null || !Regex.IsMatch(key, @"\A(cl|cu):(0|[1-9][0-9]*)\z") || !int.TryParse(key.AsSpan(3), out _)))
+            throw new ArgumentException("Invalid GPU selection. Scan GPUs and save your selection again.");
+        if (keys.Distinct(StringComparer.Ordinal).Count() != keys.Length)
+            throw new ArgumentException("Each GPU can only be selected once.");
+        if (occupancy is < 1 or > 100 || temperature is < 50 or > 90)
+            throw new ArgumentException("Check GPU intensity (1–100) and temperature (50–90).");
+
+        var arguments = new List<string>();
+        foreach (var backend in keys.GroupBy(key => key[..2]))
+        {
+            arguments.Add($"--{backend.Key}-devices");
+            arguments.Add(string.Join(",", backend.Select(key => $"{key[3..]}:b50:o{occupancy}:m1:t{temperature}")));
+        }
+        return arguments.ToArray();
+    }
     public static List<Gpu> Parse(string output)
     {
         var result = new List<Gpu>(); string backend = "";
@@ -43,7 +63,19 @@ public class Settings
     public string WorkerName { get; set; } = "ocm";
     public string MinerPath { get; set; } = "";
     public string DataPath { get; set; } = "";
-    public string GpuKey { get; set; } = "";
+    private string[]? gpuKeys;
+    public string[] GpuKeys
+    {
+        get => gpuKeys ?? [];
+        set => gpuKeys = value ?? [];
+    }
+    // Read the single selection saved by v0.5.0. An explicit list takes precedence.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GpuKey
+    {
+        get => null;
+        set { if (!string.IsNullOrEmpty(value)) gpuKeys ??= [value]; }
+    }
     public bool AutoAi { get; set; } = true;
     public int IdleSeconds { get; set; } = 30;
     public int Occupancy { get; set; } = 75;
@@ -67,17 +99,24 @@ public class Settings
         File.WriteAllText(temp, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(temp, FilePath, true);
     }
-    public Settings Copy() => (Settings)MemberwiseClone();
-    public void Validate()
+    public Settings Copy()
+    {
+        var copy = (Settings)MemberwiseClone();
+        copy.GpuKeys = [.. GpuKeys];
+        return copy;
+    }
+    public void Validate() => ValidatedDeviceArguments();
+    private string[] ValidatedDeviceArguments()
     {
         if (!AddressValidator.Valid(Address)) throw new ArgumentException("Enter a valid mainnet Vertcoin receiving address. Check the whole address, including its checksum.");
         ValidatePool(PoolUrl);
         if (!Regex.IsMatch(WorkerName, @"^[A-Za-z0-9_-]{1,32}$")) throw new ArgumentException("Use 1–32 letters, numbers, underscores or hyphens for the worker name.");
         if (PoolPassword.Length > 256 || PoolPassword.Any(char.IsControl)) throw new ArgumentException("The pool password is invalid.");
-        if (IdleSeconds is < 5 or > 3600 || Occupancy is < 1 or > 100 || Temperature is < 50 or > 90) throw new ArgumentException("Check idle delay (5–3600), GPU intensity (1–100) and temperature (50–90).");
-        if (!Regex.IsMatch(GpuKey, @"^(cl|cu):\d+$")) throw new ArgumentException("Choose a GPU in Settings. Use Scan GPUs after preparing the miner.");
+        if (IdleSeconds is < 5 or > 3600) throw new ArgumentException("Choose an idle delay between 5 and 3600 seconds.");
+        var devices = Gpu.DeviceArguments(GpuKeys, Occupancy, Temperature);
         if (!File.Exists(MinerPath)) throw new FileNotFoundException("Prepare the miner in Settings or select your VerthashMiner.exe.");
         if (!File.Exists(DataPath) || new FileInfo(DataPath).Length != MinerSetup.DataBytes) throw new FileNotFoundException("Prepare the Verthash data file in Settings, or select an existing valid verthash.dat.");
+        return devices;
     }
     public static Uri ValidatePool(string url)
     {
@@ -87,10 +126,10 @@ public class Settings
     }
     public string[] MinerArguments()
     {
-        Validate(); var parts = GpuKey.Split(':');
+        var devices = ValidatedDeviceArguments();
         string user = Pool.WorkerSuffix && PoolId != "custom" ? $"{Address}.{WorkerName}" : Address;
         return ["--url", PoolUrl, "--user", user, "--pass", PoolPassword, "--verthash-data", DataPath,
-            parts[0] == "cu" ? "--cu-devices" : "--cl-devices", $"{parts[1]}:b50:o{Occupancy}:m1:t{Temperature}",
+            .. devices,
             "--retries", "5", "--retry-pause", "10", "--timeout", "30", "--no-redirect", "--log-file"];
     }
 }

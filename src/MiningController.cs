@@ -19,8 +19,10 @@ internal sealed class IdlePolicy
 internal record MiningStatus(string State, string Detail, bool Active, double Hashrate = 0, int Accepted = 0, int Total = 0, string Ai = "Checking", string Log = "");
 internal sealed class MinerStats
 {
-    private readonly Dictionary<string,double> rates = new();
-    public double Hashrate { get; private set; }
+    private readonly Dictionary<string,double> rates = new(StringComparer.OrdinalIgnoreCase);
+    private int? openClWorkers;
+    public double Hashrate => rates.Values.Sum();
+    public int ReportingGpuCount => rates.Values.Count(rate => rate > 0);
     public int Accepted { get; private set; }
     public int Total { get; private set; }
     public string LastError { get; private set; } = "";
@@ -32,8 +34,19 @@ internal sealed class MinerStats
         if (rate.Success && double.TryParse(rate.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double n))
         {
             rates[rate.Groups[1].Value] = n * (rate.Groups[3].Value.ToUpperInvariant() switch { "M" => 1000, "G" => 1000000, "" => 0.001, _ => 1 });
-            Hashrate = rates.Values.Sum();
         }
+        // A hot or exited worker stops reporting while other GPUs keep mining.
+        var hot = Regex.Match(line, @"((?:cl|cu)_device\(\d+\)):\s*gpu temperature limit has reached", RegexOptions.IgnoreCase);
+        if (hot.Success) rates.Remove(hot.Groups[1].Value);
+
+        // VerthashMiner logs per-backend ordinals for rates, but uses a global
+        // thread ID (all OpenCL workers first) when a CUDA worker exits.
+        var configured = Regex.Match(line, @"Configured (\d+)\(CL\)");
+        if (configured.Success && int.TryParse(configured.Groups[1].Value, out int clCount))
+            openClWorkers = clCount;
+        var exit = Regex.Match(line, @"Exiting worker thread id\((\d+)\)");
+        if (exit.Success && openClWorkers is int offset && int.TryParse(exit.Groups[1].Value, out int thread))
+            rates.Remove(thread < offset ? $"cl_device({thread})" : $"cu_device({thread - offset})");
         var shares = Regex.Match(line, @"accepted:\s*(\d+)/(\d+)");
         if(shares.Success) { Accepted=int.Parse(shares.Groups[1].Value); Total=int.Parse(shares.Groups[2].Value); LastError = ""; }
         if (line.Contains("ERROR") || line.Contains("failed", StringComparison.OrdinalIgnoreCase)) LastError = line;
@@ -56,7 +69,7 @@ internal sealed class MiningController : IAsyncDisposable
     public async Task StopAsync()
     {
         cancel?.Cancel(); if(task != null) await task;
-        Changed?.Invoke(new("Mining stopped", "The GPU is yours. Start mining whenever you’re ready.", false, Ai:"Not monitoring"));
+        Changed?.Invoke(new("Mining stopped", "Start mining whenever you’re ready.", false, Ai:"Not monitoring"));
     }
     private async Task Loop(Settings settings, string[] args, CancellationToken ct)
     {
@@ -89,7 +102,10 @@ internal sealed class MiningController : IAsyncDisposable
                 ReadLog();
                 string title = conflict ? "Paused · another miner" : !should ? ai == AiState.Busy ? "Paused · AI has the GPU" : ai == AiState.Unknown ? "Paused · checking AI" : "Waiting for idle GPU" : stats.LastError != "" ? "Miner needs attention" : stats.Hashrate > 0 ? "Mining active" : "Starting miner";
                 string detail = conflict ? "Close the other miner to resume automatically." : !should ? ai == AiState.Busy ? "Mining will resume after your local AI finishes." : ai == AiState.Unknown ? "AI status is unavailable. Mining stays paused until it can be checked." : $"Waiting for {settings.IdleSeconds} seconds of continuous AI idle time." : stats.LastError != "" ? stats.LastError : stats.Hashrate > 0 ? $"{settings.Pool.Name} · payouts to your chosen VTC address" : "Verifying Verthash data and connecting to the selected pool…";
-                if(launched && stats.MonitoringUnavailable) detail += " Temperature monitoring is unavailable; the miner cannot enforce its temperature limit on this GPU.";
+                if (launched && settings.GpuKeys.Length > 1)
+                    detail += $" · {stats.ReportingGpuCount}/{settings.GpuKeys.Length} GPUs reporting hashrate";
+                if (launched && stats.MonitoringUnavailable)
+                    detail += " At least one GPU has no temperature monitoring and cannot enforce the temperature limit.";
                 Changed?.Invoke(new(title, detail, launched, launched ? stats.Hashrate : 0, stats.Accepted, stats.Total, settings.AutoAi ? ai.ToString() : "Manual mining", string.Join(Environment.NewLine,lines)));
                 await Task.Delay(1000,ct);
             }

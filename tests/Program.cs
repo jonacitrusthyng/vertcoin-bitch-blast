@@ -7,10 +7,11 @@ using System.Text.Json;
 using VertcoinOcm;
 using IdleGpu;
 
+if(args.Length>1 && args[0]=="--benchmark" && args[1]=="--url") { await MultiGpuTests.RunBenchmarkFixtureAsync(args); return; }
 if(args.Length>0 && args[0]=="--url")
 {
     File.WriteAllText(Path.Combine(AppContext.BaseDirectory,"fixture-pid.txt"),Environment.ProcessId.ToString());
-    File.WriteAllText(Path.Combine(Environment.CurrentDirectory,DateTime.UtcNow.ToString("yyyy-MM-dd HH-mm-ss")+".txt"),"INFO cl_device(0): temp:60C, hashrate: 125.50 kH/s\nINFO accepted: 2/3 (66.67%), total hashrate: 125.50 kH/s\n");
+    File.WriteAllText(Path.Combine(Environment.CurrentDirectory,DateTime.UtcNow.ToString("yyyy-MM-dd HH-mm-ss")+".txt"),"INFO cl_device(0): temp:60C, hashrate: 125.50 kH/s\nINFO cu_device(0): hashrate: 200.00 kH/s\nINFO accepted: 2/3 (66.67%), total hashrate: 325.50 kH/s\n");
     await Task.Delay(Timeout.Infinite);return;
 }
 if(args.Length>0 && args[0]=="--fixture") { File.WriteAllText(args[1],JsonSerializer.Serialize(new {Pid=Environment.ProcessId,Args=args.Skip(2).ToArray()})); await Task.Delay(Timeout.Infinite); return; }
@@ -57,6 +58,9 @@ stats.Read("WARN cl_device(0):Monitoring has been disabled. No backends availabl
 Check(stats.MonitoringUnavailable,"unsupported temperature monitoring is surfaced");
 
 string scratch=Path.Combine(Path.GetTempPath(),"OcmTests-"+Guid.NewGuid());Directory.CreateDirectory(scratch);
+string dataFile=Path.Combine(scratch,"test.dat");using(var file=File.Create(dataFile))file.SetLength(MinerSetup.DataBytes);
+MultiGpuTests.Run(Check, dataFile);
+if(args.SequenceEqual(["--gpu-tests"])) { Directory.Delete(scratch,true); Console.WriteLine($"{passed} checks passed."); return; }
 async Task<int> ReadPid(string path) {for(int i=0;i<100 && !File.Exists(path);i++)await Task.Delay(50);using var doc=JsonDocument.Parse(File.ReadAllText(path));return doc.RootElement.GetProperty("Pid").GetInt32();}
 bool Running(int pid) {try{using var p=Process.GetProcessById(pid);return !p.HasExited;}catch(ArgumentException){return false;}}
 string receipt=Path.Combine(scratch,"arguments.json");
@@ -76,9 +80,9 @@ var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((I
 var server=Task.Run(async()=>{using var c=await listener.AcceptTcpClientAsync();using var reader=new StreamReader(c.GetStream(),leaveOpen:true);string? request=await reader.ReadLineAsync();if(request?.Contains("mining.subscribe")!=true)throw new Exception("bad subscribe");await c.GetStream().WriteAsync(Encoding.UTF8.GetBytes("{\"id\":1,\"result\":[[],\"abc\",4],\"error\":null}\n"));});
 string connection=await MinerSetup.CheckPoolAsync($"stratum+tcp://127.0.0.1:{port}",CancellationToken.None);await server;listener.Stop();Check(connection.StartsWith("Stratum responding"),"pool check parses a real socket response");
 string fixture=Path.Combine(scratch,"OcmFixture.exe");File.Copy(Environment.ProcessPath!,fixture);
-string dataFile=Path.Combine(scratch,"test.dat");using(var file=File.Create(dataFile))file.SetLength(MinerSetup.DataBytes);
+await MultiGpuTests.CheckBenchmarkAsync(Check, scratch, dataFile);
 AiState probeState=AiState.Idle;
-var liveSettings=new Settings {Address="vtc1q49ed04t8vqclja67awkjjgxdre5n0exzumlm62",MinerPath=fixture,DataPath=dataFile,GpuKey="cl:0",AutoAi=true,IdleSeconds=5};
+var liveSettings=new Settings {Address="vtc1q49ed04t8vqclja67awkjjgxdre5n0exzumlm62",MinerPath=fixture,DataPath=dataFile,GpuKeys=["cl:0","cu:2"],AutoAi=true,IdleSeconds=5};
 var liveArgs=liveSettings.MinerArguments();
 Check(liveArgs[Array.IndexOf(liveArgs,"--user")+1]==liveSettings.Address+".ocm" && !liveArgs.Contains("--coinbase-addr") && !liveArgs.Contains("--benchmark"),"live mining directs payouts only to the user-supplied wallet");
 var active=new TaskCompletionSource<MiningStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -88,7 +92,7 @@ await using(var controller=new MiningController { Probe=(_,_)=>Task.FromResult(p
     controller.Changed+=s=>{if(s.Hashrate>0)active.TrySetResult(s);if(s.State=="Paused · AI has the GPU")paused.TrySetResult(s);};
     controller.Start(liveSettings);
     var mining=await active.Task.WaitAsync(TimeSpan.FromSeconds(15));
-    Check(mining.Hashrate==125.50 && mining.Accepted==2 && mining.Total==3,"controller consumes real worker log and reports live statistics");
+    Check(mining.Hashrate==325.50 && mining.Accepted==2 && mining.Total==3,"controller consumes real worker log and reports live statistics");
     int fixturePid=int.Parse(File.ReadAllText(Path.Combine(scratch,"fixture-pid.txt")));
     probeState=AiState.Busy;await paused.Task.WaitAsync(TimeSpan.FromSeconds(5));
     Check(!Running(fixturePid),"controller stops actual worker when AI becomes busy");
