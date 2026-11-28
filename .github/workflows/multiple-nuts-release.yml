@@ -1,0 +1,41 @@
+name: Publish Multiple Nuts field test
+on:
+  push:
+    branches: [package-multiple-nuts]
+    paths: [.github/workflows/multiple-nuts-release.yml]
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read release notes and check out tested source
+        shell: pwsh
+        run: |
+          Copy-Item .github/multiple-nuts-release.md "$env:RUNNER_TEMP/notes.md"
+          git checkout --detach b26a94fd2260a39f911d379608d3436727b9907d
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build Windows app and run tests
+        shell: pwsh
+        run: |
+          ./fetch-music.ps1
+          ./build.ps1
+          ./build/tests/OcmTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package and publish prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = 'Bitch-Blast-Multiple-Nuts-Windows-x64.zip'
+          Copy-Item README.md, LICENSE build/app
+          Compress-Archive -Path build/app/* -DestinationPath $zip
+          git format-patch -1 --output=Multiple-Nuts.patch HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ($zip, 'Multiple-Nuts.patch' | ForEach-Object { (Get-FileHash $_).Hash.ToLower() + '  ' + $_ }) | Set-Content SHA256SUMS.txt -Encoding ascii
+          gh release create v0.5.0-multiple-nuts --target b26a94fd2260a39f911d379608d3436727b9907d --prerelease --title 'Bitch Blast! 💥 Multiple Nuts 🥜' --notes-file "$env:RUNNER_TEMP/notes.md" $zip Multiple-Nuts.patch SHA256SUMS.txt
